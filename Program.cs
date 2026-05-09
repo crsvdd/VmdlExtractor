@@ -40,7 +40,7 @@ namespace VmdlExtractor;
 internal static class Program
 {
     private const string VersionBanner =
-        "VmdlExtractor v5.3 (full ModelDoc merge + sanitize fix + dmx weight fix + include-deps)";
+        "VmdlExtractor v5.3.1 (strip AnimAddLayer refs to multipose sequences)";
 
     private static readonly string[] ModelDepExts =
         [".vmesh", ".vmorf", ".vphys", ".vagrp", ".vanim", ".vmodel", ".vseq", ".vpulse"];
@@ -70,6 +70,12 @@ internal static class Program
     internal static bool SkipDisableNonWhitelistedMods = true;  // prune hack вЂ” DISABLED
     internal static bool SkipFieldLevelModifierInject = true;   // field-level inject вЂ” DISABLED (РЅРµ СЂР°Р±РѕС‚Р°РµС‚)
     internal static bool SkipExtractMotionSanitize;             // ExtractMotion neutralizer вЂ” ENABLED (С„РёРєСЃ 10x speed)
+    // Multipose-layer strip neutralizer. ENABLED by default in v5.3.1
+    // (fixes systematic in-match body flipping during run+turn). Opt-out
+    // via --keep-multipose-layers if a specific model relies on the broken
+    // overlay (none observed in 7.28c+ heroes - Pudge/CM/Old SF/SFA all
+    // exhibit identical VRF behaviour: turns.dmx === @turns_lookFrame_0.dmx).
+    internal static bool SkipMultiposeLayerStrip;
     // Hardcoded whitelist (СЃРёРЅС…СЂРѕРЅРёР·РёСЂРѕРІР°РЅ СЃ scripts/activity_modifier_weights.txt
     // РІ Dota 2 7.28c). РСЃРїРѕР»СЊР·СѓРµС‚СЃСЏ РєР°Рє fallback, РµСЃР»Рё С„Р°Р№Р» РЅРµ РґРѕСЃС‚СѓРїРµРЅ.
     private static readonly string[] BuiltinModifierWhitelist =
@@ -139,6 +145,7 @@ internal static class Program
                 case "--no-prune-modifiers":          SkipDisableNonWhitelistedMods = true;  break;
                 case "--no-field-mod-inject":         SkipFieldLevelModifierInject = true; break;
                 case "--no-motion-sanitize":          SkipExtractMotionSanitize = true; break;
+                case "--keep-multipose-layers":       SkipMultiposeLayerStrip = true; break;
                 case "--copy-to":                     copyTo = args[++i]; break;
                 case "--copy-from":                   copyFrom = args[++i].Replace('\\', '/').Trim('/'); break;
                 case "--vmdlc-target":                vmdlcTarget = args[++i]; break;
@@ -2428,6 +2435,18 @@ internal static class Program
         var modsByName = new Dictionary<string, List<(string Name, int Weight)>>(StringComparer.OrdinalIgnoreCase);
         // Set: anim name в†’ РЅСѓР¶РЅРѕ `delta = true`.
         var deltaByName = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // v5.3.1: Set of multipose sequences (m_bMulti=1). VRF cannot
+        // reconstruct multipose blend graphs from compiled .vmdl_c, so it
+        // emits these as plain AnimFile + a duplicate of one lookFrame DMX.
+        // When run-style sequences reference such a multipose via
+        // AnimAddLayer { anim_name = "<multi>" }, ModelDoc adds the
+        // single-frame "first lookFrame pose" additively to run - the
+        // overlay is non-zero (a real turn pose), producing systematic
+        // body/limb flipping in match (where AnimGraph2 is active) while
+        // staying invisible in the loadout/profile preview. We strip those
+        // AnimAddLayer references so run plays cleanly without the broken
+        // overlay.
+        var multiposeNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         foreach (var seq in sequences)
         {
@@ -2435,12 +2454,14 @@ internal static class Program
             try { animName = seq.GetStringProperty("m_sName"); } catch { continue; }
             if (string.IsNullOrEmpty(animName)) continue;
 
-            // m_bLegacyDelta Р»РµР¶РёС‚ РІРѕ РІР»РѕР¶РµРЅРЅРѕРј `m_flags` Р±Р»РѕРєРµ.
+            // m_bLegacyDelta Рё m_bMulti Р»РµР¶Р°С‚ РІРѕ РІР»РѕР¶РµРЅРЅРѕРј `m_flags` Р±Р»РѕРєРµ.
             try
             {
                 var flags = seq.GetSubCollection("m_flags");
                 if (flags != null && flags.GetBooleanProperty("m_bLegacyDelta"))
                     deltaByName.Add(animName);
+                if (flags != null && flags.GetBooleanProperty("m_bMulti"))
+                    multiposeNames.Add(animName);
             }
             catch { }
 
@@ -2568,6 +2589,11 @@ internal static class Program
             }
 
             // 2) delta = true вЂ” РґР»СЏ sequence c m_bLegacyDelta=true.
+            // Note: m_bLegacyDelta=1 is set ONLY on the user-facing
+            // multipose sequence (e.g. 'turns_arcana'); the @-prefixed
+            // source AnimFiles (@turns_arcana, @turns_arcana_lookFrame_*)
+            // have m_bLegacyDelta=0 in Valve ASEQ and must remain so.
+            // We honour that here by patching only ASEQ-flagged names.
             if (deltaByName.Contains(animName))
             {
                 var dfMatch = deltaFalseRx.Match(block);
@@ -2604,6 +2630,21 @@ internal static class Program
             if (deltaPatched > 0)
                 Console.WriteLine($"    вњ“ patched delta=true on {deltaPatched} legacy-delta AnimFile node(s)");
         }
+
+        // v5.3.1: strip AnimAddLayer/AnimAdd{Pose,World}Layer references to
+        // multipose (m_bMulti=1) sequences. See comment above multiposeNames
+        // for rationale. We do this as a post-pass on the already-mutated
+        // text so indices for prior replacements are not affected.
+        var afterInject = sb.ToString();
+        if (multiposeNames.Count > 0 && !SkipMultiposeLayerStrip)
+        {
+            afterInject = StripMultiposeAddLayers(afterInject, multiposeNames, verbose, summary);
+        }
+        else if (SkipMultiposeLayerStrip && multiposeNames.Count > 0 && verbose)
+        {
+            Console.WriteLine($"    вЉ multipose AnimAddLayer strip SKIPPED (--keep-multipose-layers)");
+        }
+        sb = new StringBuilder(afterInject);
 
         // Р’С‚РѕСЂРѕР№ РїСЂРѕС…РѕРґ: РґРµРґСѓРїР»РёРєР°С†РёСЏ Р°РєС‚РёРІРёС‚Рё-РєР°РЅРґРёРґР°С‚РѕРІ.
         // РљРѕРіРґР° РЅРµСЃРєРѕР»СЊРєРѕ AnimFile РІ .vmdl РёРјРµСЋС‚ РѕРґРёРЅР°РєРѕРІС‹Р№ РєР»СЋС‡
@@ -2907,6 +2948,9 @@ internal static class Program
             }
 
             // 2) delta = false в†’ delta = true РґР»СЏ РґРµР»СЊС‚-sequence.
+            // Note: only patch ASEQ-flagged names (e.g. 'turns_arcana');
+            // do NOT propagate to @-prefixed helpers - they are NOT delta
+            // in Valve ASEQ (verified via m_bLegacyDelta=0).
             if (deltaByName.Contains(animName))
             {
                 var df = deltaFalseRx.Match(block);
@@ -3618,6 +3662,40 @@ internal static class Program
                 case ']': depth--; break;
             }
         }
+        return result;
+    }
+
+    // v5.3.1: remove every `{ _class = "AnimAddLayer" anim_name = "<name>" }`
+    // (or AnimAddPoseLayer / AnimAddWorldSpaceLayer) whose anim_name targets
+    // a multipose (m_bMulti=1) sequence. VRF cannot reconstruct multipose
+    // blend graphs - it emits the multipose as a plain AnimFile pointing at
+    // a duplicate of the first lookFrame DMX. When ModelDoc compiles such
+    // an AnimAddLayer, the engine adds that single non-zero "look" pose
+    // additively onto the host run animation, producing systematic body
+    // flipping in match (where AnimGraph2 runs) but invisible in profile
+    // preview (which plays activities raw without overlays).
+    private static string StripMultiposeAddLayers(
+        string text, HashSet<string> multiposeNames, bool verbose, MergeSummary summary)
+    {
+        var animNameRx = new Regex(@"anim_name\s*=\s*""([^""]+)""", RegexOptions.Compiled);
+
+        int stripped = 0;
+        var hits = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = RemoveMatchingNodes(text, (cls, nodeText) =>
+        {
+            if (cls != "AnimAddLayer" && cls != "AnimAddPoseLayer" && cls != "AnimAddWorldSpaceLayer")
+                return false;
+            var m = animNameRx.Match(nodeText);
+            if (!m.Success) return false;
+            var an = m.Groups[1].Value;
+            if (!multiposeNames.Contains(an)) return false;
+            stripped++;
+            hits.Add(an);
+            return true;
+        });
+        if (verbose && stripped > 0)
+            Console.WriteLine(
+                $"    [v5.3.1] stripped {stripped} AnimAddLayer ref(s) to multipose sequence(s) ({string.Join(", ", hits)})");
         return result;
     }
 
@@ -4398,6 +4476,9 @@ internal static class Program
             "                               Replaces manual ModelDoc Save & Build workflow.\n" +
             "      --resourcecompiler <p>   Path to resourcecompiler.exe (auto-detected from --copy-to).\n" +
             "      --no-motion-sanitize     Skip ExtractMotion neutralization in .vmdl source.\n" +
+            "      --keep-multipose-layers  Skip stripping AnimAddLayer refs to m_bMulti=1 sequences\n" +
+            "                               (the v5.3.1 in-match flipped-body fix - opt out only if a\n" +
+            "                               specific model relies on the broken overlay).\n" +
             "  -v, --verbose                Per-file diagnostics + merge summary.\n" +
             "      --version                Print version banner.\n" +
             "  -h, --help                   Show this help.\n\n" +

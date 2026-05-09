@@ -3,6 +3,7 @@
 # ---------------------------------------------------------------------------
 bin/
 obj/
+publish/
 *.user
 *.suo
 .vs/
@@ -23,8 +24,11 @@ valve_pure/
 valve_pure_extract/
 out/
 out_*/
+test_out_*/
+test_valve_orig/
 _xtest/
 _scratch/
+progress.txt
 
 # Tooling logs / scanner dumps
 all_files.txt

@@ -16,13 +16,17 @@
     <PackageReference Include="ValvePak" Version="4.0.0.142" />
   </ItemGroup>
 
-  <!-- Diag/ вЂ” РѕС‚РґРµР»СЊРЅС‹Р№ РїСЂРѕРµРєС‚ (РґРёР°Рі-РёРЅСЃС‚СЂСѓРјРµРЅС‚С‹ Probe/DmxDump). РСЃРєР»СЋС‡Р°РµРј,
-       С‡С‚РѕР±С‹ default-glob SDK РЅРµ С‚СЏРЅСѓР» РёС… РІ РѕСЃРЅРѕРІРЅРѕР№ EXE. -->
+  <!-- Diag/ — отдельные проекты диагностики (Probe/MotionDiff/RegressionSweep/etc).
+       Исключаем, чтобы default-glob SDK не тянул их в основной EXE.
+       test_out_*/, _xtest/, _xstage/ — workspace scratch (могут содержать
+       свои obj/AssemblyInfo от sub-проектов, которые ломают сборку). -->
   <ItemGroup>
-    <Compile Remove="Diag\**" />
-    <Compile Remove="_xtest\**" />
-    <Compile Remove="_*\**" />
+    <Compile Remove="Diag\**\*.cs" />
+    <Compile Remove="test_out_*\**\*.cs" />
+    <Compile Remove="_xtest\**\*.cs" />
+    <Compile Remove="_xstage\**\*.cs" />
     <None Remove="Diag\**" />
+    <None Remove="test_out_*\**" />
   </ItemGroup>
 
 </Project>

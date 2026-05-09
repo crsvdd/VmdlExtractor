@@ -44,3 +44,6 @@ Thumbs.db
 Desktop.ini
 .DS_Store
 *~
+
+# Regression-sweep local outputs
+Diag/RegressionSweep/*.json

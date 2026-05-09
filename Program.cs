@@ -40,7 +40,7 @@ namespace VmdlExtractor;
 internal static class Program
 {
     private const string VersionBanner =
-        "VmdlExtractor v5.3.1 (strip AnimAddLayer refs to multipose sequences)";
+        "VmdlExtractor v5.3.2 (MaterialGroupList reconstruct + activity-array fidelity)";
 
     private static readonly string[] ModelDepExts =
         [".vmesh", ".vmorf", ".vphys", ".vagrp", ".vanim", ".vmodel", ".vseq", ".vpulse"];
@@ -70,7 +70,7 @@ internal static class Program
     internal static bool SkipDisableNonWhitelistedMods = true;  // prune hack вЂ” DISABLED
     internal static bool SkipFieldLevelModifierInject = true;   // field-level inject вЂ” DISABLED (РЅРµ СЂР°Р±РѕС‚Р°РµС‚)
     internal static bool SkipExtractMotionSanitize;             // ExtractMotion neutralizer вЂ” ENABLED (С„РёРєСЃ 10x speed)
-    // Multipose-layer strip neutralizer. ENABLED by default in v5.3.1
+    // Multipose-layer strip neutralizer. ENABLED by default since v5.3.1
     // (fixes systematic in-match body flipping during run+turn). Opt-out
     // via --keep-multipose-layers if a specific model relies on the broken
     // overlay (none observed in 7.28c+ heroes - Pudge/CM/Old SF/SFA all
@@ -101,6 +101,14 @@ internal static class Program
         string? vmdlcTarget = null;
         bool autoBuild = false;
         string? resourceCompiler = null;
+        // --fix-motion mode: standalone post-compile patch on an existing
+        // .vmdl_c. Copies m_movementArray entries from a donor VPK so engine
+        // gets correct per-anim velocity for cycle_rate scaling. Use when
+        // you already compiled in ModelDoc and the recompiled output has
+        // zeroed/empty movement arrays causing locomotion detach bugs.
+        string? fixMotionTarget = null;
+        string? donorVpkPath = null;
+        string? donorVpkInner = null;
         bool verbose = false;
         // Default: flat layout matching VRF's emitted RenderMeshFile/AnimFile filename paths
         // (`models/heroes/<x>/<vmdl_basename>_<mesh>.dmx`). Use --model-folder to opt back into
@@ -151,6 +159,9 @@ internal static class Program
                 case "--vmdlc-target":                vmdlcTarget = args[++i]; break;
                 case "--build":                       autoBuild = true; break;
                 case "--resourcecompiler":            resourceCompiler = args[++i]; break;
+                case "--fix-motion":                  fixMotionTarget = args[++i]; break;
+                case "--donor-vpk":                   donorVpkPath    = args[++i]; break;
+                case "--donor-inner":                 donorVpkInner   = args[++i]; break;
                 case "-v": case "--verbose": verbose = true; break;
                 case "--version": Console.WriteLine(VersionBanner); return 0;
                 case "-h": case "--help": PrintHelp(); return 0;
@@ -158,6 +169,16 @@ internal static class Program
         }
 
         Console.WriteLine(VersionBanner);
+
+        // ── Standalone --fix-motion mode ─────────────────────────────────
+        // Patches m_movementArray in-place on a recompiled .vmdl_c using
+        // values from the donor VPK. No ModelDoc/resourcecompiler needed.
+        // Fixes locomotion-detach bugs (model outruns entity at high speeds)
+        // caused by ModelDoc compile zeroing motion arrays.
+        if (!string.IsNullOrEmpty(fixMotionTarget))
+        {
+            return RunFixMotion(fixMotionTarget, donorVpkPath, donorVpkInner, verbose);
+        }
 
         if (string.IsNullOrEmpty(input) || string.IsNullOrEmpty(output))
         {
@@ -348,14 +369,34 @@ internal static class Program
                 continue;
             }
 
-            // Motion patch FIRST вЂ” fixes the 10Г— locomotion-speed bug by zeroing
-            // m_movementArray entries that VRF's ExtractMotion nodes caused our
-            // compiler to populate. This pass goes through VRF's
-            // `Resource.Serialize` which duplicates Mesh blocks (~2.5Г— file
-            // bloat), but the bloat is benign at runtime (engine reads first
-            // block of each type) and is the price for keeping the speed-bug
-            // fix in pure C# without writing a KV3 binary serialiser.
-            int patchCount = PatchVmdlcMotionArray(compiledPath, verbose);
+            // Motion patch FIRST — copies authoritative `m_movementArray` from
+            // the donor VPK (Valve's original .vmdl_c) into our recompiled
+            // resource. Required because:
+            //   - SanitizeExtractMotion forces all extract_t*=false in .vmdl
+            //     to dodge the 10× speed bug from VRF over-emitting
+            //     ExtractMotion nodes.
+            //   - With extract_t*=false, ModelDoc compile produces an empty
+            //     or zero-filled `m_movementArray` for *every* anim — incl.
+            //     run/walk/sprint where engine NEEDS real per-anim velocity
+            //     to compute cycle_rate. Without it the locomotion anim
+            //     plays at native fps regardless of hero speed → model
+            //     visibly outruns its entity (treadmill detach + snap-back).
+            // Fix: read original .vmdl_c from donor VPK, build name→
+            // m_movementArray map, paste donor entries verbatim into our
+            // compiled output. For anims absent in donor (user-added custom
+            // sequences) we fall back to the legacy zero-entry behaviour.
+            // Goes through VRF's `Resource.Serialize` which duplicates Mesh
+            // blocks (~2.5× file bloat); benign at runtime (engine reads
+            // first block of each type) and is the price for staying in
+            // pure C# without a custom KV3 binary serialiser.
+            string? donorVpkRel = null;
+            if (donorPkg != null)
+            {
+                donorVpkRel = rel.Replace('\\', '/');
+                if (!donorVpkRel.EndsWith(".vmdl_c", StringComparison.OrdinalIgnoreCase))
+                    donorVpkRel = Path.ChangeExtension(donorVpkRel, ".vmdl_c");
+            }
+            int patchCount = PatchVmdlcMotionArray(compiledPath, donorPkg, donorVpkRel, verbose);
             if (patchCount > 0) patched++;
 
             // Fidelity transplant LAST вЂ” splice fully-formed blocks (MRPH,
@@ -461,14 +502,87 @@ internal static class Program
     private record PatchResult(int Patched, int AlreadyOk, int Empty);
 
     /// <summary>
-    /// Apply post-compile motion patch: replace per-frame m_movementArray entries
-    /// with single zero entry (matches Valve's original compile behaviour).
-    /// Skips animations already in zero/empty state вЂ” file untouched if no changes.
+    /// Standalone CLI entry: apply <see cref="PatchVmdlcMotionArray"/> on an
+    /// already-compiled .vmdl_c without re-running ModelDoc/resourcecompiler.
+    /// Auto-detects the inner VPK path from the target if --donor-inner not
+    /// given by stripping everything before "models/" (works for Dota 2
+    /// hero models in addons).
     /// </summary>
-    private static int PatchVmdlcMotionArray(string vmdlcPath, bool verbose)
+    private static int RunFixMotion(string targetVmdlc, string? donorVpk, string? innerOverride, bool verbose)
+    {
+        if (!File.Exists(targetVmdlc))
+        {
+            Console.Error.WriteLine($"[fix-motion] target .vmdl_c not found: {targetVmdlc}");
+            return 2;
+        }
+        if (string.IsNullOrEmpty(donorVpk) || !File.Exists(donorVpk))
+        {
+            Console.Error.WriteLine("[fix-motion] --donor-vpk is required and must point to an existing .vpk");
+            return 2;
+        }
+
+        // Auto-detect VPK-inner path: strip everything up to "models/" or
+        // "particles/" etc. so e.g.
+        //   E:\..\dota_addons\X\models\heroes\arc_warden\arc_warden.vmdl_c
+        // becomes models/heroes/arc_warden/arc_warden.vmdl_c.
+        var inner = innerOverride;
+        if (string.IsNullOrEmpty(inner))
+        {
+            var norm = targetVmdlc.Replace('\\', '/');
+            string[] roots = { "/models/", "/particles/", "/sounds/", "/materials/" };
+            foreach (var r in roots)
+            {
+                int idx = norm.IndexOf(r, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) continue;
+                inner = norm[(idx + 1)..];
+                break;
+            }
+        }
+        if (string.IsNullOrEmpty(inner))
+        {
+            Console.Error.WriteLine("[fix-motion] could not auto-detect VPK-inner path; pass --donor-inner explicitly.");
+            return 2;
+        }
+
+        Console.WriteLine($"[fix-motion] target : {targetVmdlc}");
+        Console.WriteLine($"[fix-motion] donor  : {donorVpk}");
+        Console.WriteLine($"[fix-motion] inner  : {inner}");
+
+        SteamDatabase.ValvePak.Package donorPkg;
+        try
+        {
+            donorPkg = new SteamDatabase.ValvePak.Package();
+            donorPkg.Read(donorVpk);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[fix-motion] donor VPK open failed: {ex.Message}");
+            return 3;
+        }
+
+        int n = PatchVmdlcMotionArray(targetVmdlc, donorPkg, inner, verbose: true);
+        Console.WriteLine($"[fix-motion] anims patched: {n}");
+        return 0;
+    }
+
+    /// <summary>
+    /// Apply post-compile motion patch: copy `m_movementArray` from the donor
+    /// VPK (Valve's original .vmdl_c) into our recompiled resource so engine
+    /// gets real per-anim velocity and cycle_rate scaling works at all hero
+    /// speeds. For anims missing in donor (custom user sequences) replace
+    /// with single zero entry (legacy behaviour). Skips anims already in
+    /// expected state — file untouched if no changes.
+    /// </summary>
+    private static int PatchVmdlcMotionArray(
+        string vmdlcPath, SteamDatabase.ValvePak.Package? donorPkg,
+        string? donorVpkInnerPath, bool verbose)
     {
         try
         {
+            // 1. Build donor map: anim name → m_movementArray (KVValue).
+            var donorMov = LoadDonorMovementMap(donorPkg, donorVpkInnerPath, verbose);
+
+            // 2. Open compiled output.
             var srcBytes = File.ReadAllBytes(vmdlcPath);
             var memStream = new MemoryStream(srcBytes, writable: false);
             var rr = new ValveResourceFormat.Resource { FileName = Path.GetFileName(vmdlcPath) };
@@ -490,19 +604,37 @@ internal static class Program
             if (!animData.ContainsKey("m_animArray")) return 0;
             var animArr = animData["m_animArray"];
 
-            int patched = 0, alreadyOk = 0, empty = 0;
+            int patchedFromDonor = 0, patchedZero = 0, alreadyOk = 0, empty = 0, donorMissing = 0;
             foreach (var kvp in animArr)
             {
                 var an = kvp.Value;
+                var name = an["m_name"]?.ToString() ?? "";
                 if (!an.ContainsKey("m_movementArray")) continue;
                 var movArr = an["m_movementArray"];
-                if (movArr == null || movArr.Count == 0) { empty++; continue; }
 
-                // Skip if already patched: single entry with all zeros.
-                if (movArr.Count == 1)
+                // 3a. Donor copy path — preferred when available.
+                if (!string.IsNullOrEmpty(name) && donorMov.TryGetValue(name, out var donorMovArr))
                 {
-                    var first = movArr.First();
-                    if (IsZeroMotionEntry(first.Value)) { alreadyOk++; continue; }
+                    if (movArr != null && MovementArrayEquals(movArr, donorMovArr))
+                    {
+                        alreadyOk++;
+                        continue;
+                    }
+                    if (movArr != null) movArr.Clear();
+                    foreach (var de in donorMovArr) movArr!.Add(de.Value);
+                    patchedFromDonor++;
+                    continue;
+                }
+
+                // 3b. No donor entry — fall back to legacy zero-entry policy
+                //     (custom anim added by user; safest assumption is no
+                //     locomotion). Skip if already empty/zero.
+                if (donorPkg != null) donorMissing++;
+                if (movArr == null || movArr.Count == 0) { empty++; continue; }
+                if (movArr.Count == 1 && IsZeroMotionEntry(movArr.First().Value))
+                {
+                    alreadyOk++;
+                    continue;
                 }
 
                 int lastEnd = 0;
@@ -528,27 +660,120 @@ internal static class Program
 
                 movArr.Clear();
                 movArr.Add(zeroEntry);
-                patched++;
+                patchedZero++;
             }
 
-            // Only rewrite file if something actually changed
-            if (patched > 0)
+            int totalPatched = patchedFromDonor + patchedZero;
+            if (totalPatched > 0)
             {
                 using var ofs = File.Create(vmdlcPath);
                 rr.Serialize(ofs);
-                if (verbose) Console.WriteLine($"  вњ“ {Path.GetFileName(vmdlcPath)}: patched={patched}, alreadyOk={alreadyOk}, empty={empty}");
+                if (verbose)
+                    Console.WriteLine($"  ✓ {Path.GetFileName(vmdlcPath)}: " +
+                        $"donor-copy={patchedFromDonor}, zero={patchedZero}, " +
+                        $"alreadyOk={alreadyOk}, empty={empty}, donorMissing={donorMissing}");
             }
             else if (verbose)
             {
-                Console.WriteLine($"  вЉ {Path.GetFileName(vmdlcPath)}: skipped (alreadyOk={alreadyOk}, empty={empty})");
+                Console.WriteLine($"  ⊘ {Path.GetFileName(vmdlcPath)}: skipped " +
+                    $"(alreadyOk={alreadyOk}, empty={empty}, donorMissing={donorMissing})");
             }
-            return patched;
+            return totalPatched;
         }
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[patch] failed for {Path.GetFileName(vmdlcPath)}: {ex.Message}");
             return 0;
         }
+    }
+
+    /// <summary>
+    /// Read donor `.vmdl_c` from VPK and return map: anim name → m_movementArray.
+    /// Returns empty dict if donor not provided or entry not found. Returned
+    /// `KVValue` objects are owned by the donor's KV tree — caller must NOT
+    /// mutate them; only read entries one-by-one and add into target movArr.
+    /// </summary>
+    private static Dictionary<string, ValveKeyValue.KVObject> LoadDonorMovementMap(
+        SteamDatabase.ValvePak.Package? donorPkg, string? donorVpkInnerPath, bool verbose)
+    {
+        var map = new Dictionary<string, ValveKeyValue.KVObject>(StringComparer.OrdinalIgnoreCase);
+        if (donorPkg == null || string.IsNullOrEmpty(donorVpkInnerPath)) return map;
+
+        try
+        {
+            var entry = donorPkg.FindEntry(donorVpkInnerPath);
+            if (entry == null)
+            {
+                if (verbose) Console.WriteLine($"    [motion] donor entry not in VPK: {donorVpkInnerPath}");
+                return map;
+            }
+            donorPkg.ReadEntry(entry, out var donorBytes);
+
+            using var ms = new MemoryStream(donorBytes, writable: false);
+            var rr = new ValveResourceFormat.Resource { FileName = Path.GetFileName(donorVpkInnerPath) };
+            rr.Read(ms);
+            var animBlock = rr.GetBlockByType(ValveResourceFormat.BlockType.ANIM);
+            if (animBlock == null) return map;
+
+            object? animDataObj = null;
+            if (animBlock is ValveResourceFormat.ResourceTypes.BinaryKV3 bkv3) animDataObj = bkv3.Data;
+            else if (animBlock is ValveResourceFormat.ResourceTypes.KeyValuesOrNTRO kvOrNtro) animDataObj = kvOrNtro.Data;
+            if (animDataObj == null) return map;
+
+            ValveKeyValue.KVObject animData = animDataObj switch
+            {
+                ValveKeyValue.KVDocument doc => doc.Root,
+                ValveKeyValue.KVObject kvo => kvo,
+                _ => null!,
+            };
+            if (animData == null || !animData.ContainsKey("m_animArray")) return map;
+
+            foreach (var kvp in animData["m_animArray"])
+            {
+                var an = kvp.Value;
+                var name = an["m_name"]?.ToString();
+                if (string.IsNullOrEmpty(name)) continue;
+                if (!an.ContainsKey("m_movementArray")) continue;
+                // KVObject indexer returns KVObject for nested collections.
+                map[name] = an["m_movementArray"];
+            }
+            if (verbose)
+                Console.WriteLine($"    [motion] donor map: {map.Count} anim(s) from {donorVpkInnerPath}");
+        }
+        catch (Exception ex)
+        {
+            if (verbose) Console.WriteLine($"    [motion] donor read failed: {ex.Message}");
+        }
+        return map;
+    }
+
+    /// <summary>
+    /// Compare two m_movementArray instances field-by-field. Used as a
+    /// no-op short-circuit so we don't rewrite a file that already matches
+    /// the donor.
+    /// </summary>
+    private static bool MovementArrayEquals(ValveKeyValue.KVObject a, ValveKeyValue.KVObject b)
+    {
+        try
+        {
+            if (a.Count != b.Count) return false;
+
+            using var ea = a.GetEnumerator();
+            using var eb = b.GetEnumerator();
+            while (ea.MoveNext() && eb.MoveNext())
+            {
+                var av = ea.Current.Value;
+                var bv = eb.Current.Value;
+                foreach (var key in new[] { "endframe", "motionflags", "v0", "v1", "angle" })
+                {
+                    var ax = av.ContainsKey(key) ? av[key]?.ToString() : null;
+                    var bx = bv.ContainsKey(key) ? bv[key]?.ToString() : null;
+                    if (!string.Equals(ax, bx, StringComparison.Ordinal)) return false;
+                }
+            }
+            return true;
+        }
+        catch { return false; }
     }
 
     // РљРѕРїРёСЂСѓРµС‚ Р’РЎР• .vmdl_c РёР· VPK (РїРѕРґ СѓРєР°Р·Р°РЅРЅС‹Рј prefix'РѕРј) РІ game-dir.
@@ -933,6 +1158,7 @@ internal static class Program
         public int FrameRatesInjected;
         public int IncludeDepsQueued;
         public int DisabledNonWhitelistModSequences;
+        public int MaterialGroupListInjected;
     }
 
     private static List<string> ProcessOneModel(
@@ -997,6 +1223,14 @@ internal static class Program
         // Р­С‚Рѕ С‚Рѕ, С‡С‚Рѕ РґРµР»Р°РµС‚ ModelDoc UI вЂ” СЂР°СЃС€РёС„СЂРѕРІР°РЅРѕ РёР· СЃС‚СЂРѕРє modeldoc_editor.dll.
         // ModelDoc compile РєРѕСЂСЂРµРєС‚РЅРѕ Р·Р°РїРёСЃС‹РІР°РµС‚ m_activityArray РІ ASEQ РёС‚РѕРіРѕРІРѕРіРѕ
         // .vmdl_c. РџР°СЂР°Р»Р»РµР»СЊРЅРѕ: СЃС‚Р°РІРёРј delta=true РґР»СЏ legacy-delta sequence.
+        // ✓ ROOT-FIX: VRF doesn't reconstruct MaterialGroupList from compiled
+        // m_materialGroups, causing skin/persona variants (e.g. axe Fall20,
+        // sven_calavera, lina arcanas, pudge_cute calavera) to be lost on
+        // re-compile. Inject a faithful MaterialGroupList node here using
+        // the compiled .vmdl_c data as ground truth.
+        if (!noSanitize && !string.IsNullOrEmpty(baseVmdlText))
+            baseVmdlText = InjectMaterialGroupList(baseVmdlText, resource, summary, verbose);
+
         if (!noSanitize && !SkipFieldLevelModifierInject && !string.IsNullOrEmpty(baseVmdlText))
             baseVmdlText = InjectActivityModifierFields(baseVmdlText, resource, summary, verbose);
         else if (SkipFieldLevelModifierInject && verbose)
@@ -1050,7 +1284,11 @@ internal static class Program
         // Р РµС€РµРЅРёРµ: Р·Р°РЅСѓР»РёС‚СЊ extract_t* С„Р»Р°РіРё РІРѕ РІСЃРµС… ExtractMotion (compile С‚РѕРіРґР°
         // РЅРµ РёР·РІР»РµРєР°РµС‚ translation, m_movementArray РѕСЃС‚Р°С‘С‚СЃСЏ РїСѓСЃС‚С‹Рј/zero).
         if (!noSanitize && !SkipExtractMotionSanitize && !string.IsNullOrEmpty(baseVmdlText))
-            baseVmdlText = SanitizeExtractMotion(baseVmdlText, summary, verbose);
+            // Pass `resource` so we can derive per-anim motion profiles from
+            // the source ANIM block — this preserves locomotion motion on
+            // run/sprint/manta anims while still neutering it on in-place
+            // anims (the original 10× speed bug fix).
+            baseVmdlText = SanitizeExtractMotion(baseVmdlText, summary, verbose, resource);
         else if (SkipExtractMotionSanitize && verbose)
             Console.WriteLine($"    вЉ ExtractMotion sanitize SKIPPED (--no-motion-sanitize)");
 
@@ -1633,20 +1871,56 @@ internal static class Program
     /// РџРѕСЃР»Рµ sanitize: m_movementArray=[{zeros}] РёР»Рё [] вЂ” engine РЅРµ РјР°СЃС€С‚Р°Р±РёСЂСѓРµС‚
     /// cycle_rate, character РїРµСЂРµРјРµС‰Р°РµС‚СЃСЏ С‡РµСЂРµР· locomotion (РІРЅРµС€РЅРёР№ motion).
     /// </summary>
-    private static string SanitizeExtractMotion(string vmdlText, MergeSummary summary, bool verbose)
+    /// <summary>
+    /// Per-animation motion-extraction profile derived from the source
+    /// .vmdl_c's m_movementArray. True components mean "ModelDoc compile
+    /// SHOULD extract this axis from root-joint translation/rotation when
+    /// rebuilding". Default (all false) = in-place animation, no extraction.
+    /// </summary>
+    private record struct MotionProfile(bool Tx, bool Ty, bool Tz, bool Rz)
     {
-        // Sanitize each `_class = "ExtractMotion"` node:
-        //   * Force every `extract_t*` flag to false вЂ” this is what actually
-        //     stops ModelDoc compile from baking per-frame root-joint motion
-        //     into m_movementArray (the cause of the 10Г— locomotion bug).
-        //   * Capitalise motion_type to PascalCase ("uniform" в†’ "Uniform",
-        //     etc.) to match the modeldoc41 schema. We deliberately do NOT
-        //     rewrite the value to "None" because that token doesn't exist
-        //     in modeldoc41 вЂ” ModelDoc would silently fall back to the
-        //     "Uniform" default on Save and the file would diff vs ours.
-        //     With extract_t*=false the motion_type value is irrelevant
-        //     anyway, so leaving the original (capitalised) keyword is the
-        //     idempotent choice.
+        public bool HasAnyMotion => Tx || Ty || Tz || Rz;
+    }
+
+    /// <summary>
+    /// Smart ExtractMotion sanitizer. When <paramref name="sourceResource"/>
+    /// is provided we read m_movementArray from the original .vmdl_c we're
+    /// decompiling and set per-anim extract_tx/ty/tz/rz flags so:
+    ///   * In-place anims (idle, channel)            → all flags = false
+    ///   * Locomotion anims (run, sprint, manta_*)   → flags reflect Valve's motion
+    /// This is the "right" fix for the 10× speed bug AND the locomotion-detach
+    /// bug at once: ModelDoc compile sees the correct per-anim flags and
+    /// produces a m_movementArray that matches Valve's binary output, so
+    /// no post-compile patching is needed for the standard ModelDoc
+    /// "Save & Build" workflow.
+    ///
+    /// When no source resource is available (e.g. extracting a stand-alone
+    /// .vmdl_c file with no donor context) we fall back to the legacy
+    /// blanket-zero behaviour, which still fixes the original 10× bug at the
+    /// cost of zeroing legitimate locomotion motion. In that mode users must
+    /// run --fix-motion (or --build) afterwards to restore real values.
+    /// </summary>
+    private static string SanitizeExtractMotion(
+        string vmdlText, MergeSummary summary, bool verbose,
+        ValveResourceFormat.Resource? sourceResource = null)
+    {
+        var motionMap = sourceResource != null
+            ? BuildMotionProfileFromResource(sourceResource, verbose)
+            : new Dictionary<string, MotionProfile>();
+
+        if (motionMap.Count == 0)
+            return LegacySanitizeExtractMotion(vmdlText, summary, verbose);
+
+        return SmartSanitizeExtractMotion(vmdlText, motionMap, summary, verbose);
+    }
+
+    /// <summary>
+    /// Blanket-zero sanitizer (legacy): forces every extract_t*=false and
+    /// PascalCases motion_type. Used as fallback when we have no source
+    /// resource to derive per-anim profiles from.
+    /// </summary>
+    private static string LegacySanitizeExtractMotion(string vmdlText, MergeSummary summary, bool verbose)
+    {
         var rx = new System.Text.RegularExpressions.Regex(
             @"\{\s*_class\s*=\s*""ExtractMotion""[^}]*\}",
             System.Text.RegularExpressions.RegexOptions.Singleline);
@@ -1660,27 +1934,264 @@ internal static class Program
             node = System.Text.RegularExpressions.Regex.Replace(node, @"extract_ty\s*=\s*true",  "extract_ty = false");
             node = System.Text.RegularExpressions.Regex.Replace(node, @"extract_tz\s*=\s*true",  "extract_tz = false");
             node = System.Text.RegularExpressions.Regex.Replace(node, @"extract_rz\s*=\s*true",  "extract_rz = false");
-            node = System.Text.RegularExpressions.Regex.Replace(node,
-                @"motion_type\s*=\s*""(uniform|linear|quadratic|none)""",
-                m2 =>
-                {
-                    var v = m2.Groups[1].Value;
-                    // Title-case + remap legacy "none"/"None" to "Uniform"
-                    // (no-op semantically when extract_t*=false, but matches
-                    // modeldoc41 which doesn't ship a "None" variant).
-                    var pascal = v.Equals("none", StringComparison.OrdinalIgnoreCase)
-                        ? "Uniform"
-                        : char.ToUpperInvariant(v[0]) + v.Substring(1);
-                    return $"motion_type = \"{pascal}\"";
-                });
+            node = SetMotionTypePascalCase(node);
             if (node != orig) patched++;
             return node;
         });
 
         if (verbose && patched > 0)
-            Console.WriteLine($"    вњ“ ExtractMotion sanitized: {patched} node(s) (extract_t*=false, motion_type PascalCased)");
+            Console.WriteLine($"    ✓ ExtractMotion sanitized (legacy blanket-zero): {patched} node(s)");
 
         return result;
+    }
+
+    /// <summary>
+    /// Smart sanitizer: walks every AnimFile block, finds its enclosing
+    /// ExtractMotion node, and sets extract_t*/_rz per the donor map. Anims
+    /// not present in the map default to all-false (safe for custom user
+    /// sequences that wouldn't have engine-driven locomotion anyway).
+    /// </summary>
+    private static string SmartSanitizeExtractMotion(
+        string vmdlText, Dictionary<string, MotionProfile> motionMap,
+        MergeSummary summary, bool verbose)
+    {
+        var animFileRx = new System.Text.RegularExpressions.Regex(
+            @"\A\s*\{\s*_class\s*=\s*""AnimFile""");
+        var extractMotionRx = new System.Text.RegularExpressions.Regex(
+            @"\A\s*\{\s*_class\s*=\s*""ExtractMotion""");
+        var nameRx = new System.Text.RegularExpressions.Regex(
+            @"^[ \t]*name\s*=\s*""([^""]+)""", System.Text.RegularExpressions.RegexOptions.Multiline);
+
+        // Pass 1: classify every balanced brace pair as AnimFile / ExtractMotion / other.
+        var animFiles = new List<(int Start, int End, string Name)>();
+        var ems = new List<(int Start, int Len, string Body)>();
+        foreach (var (bStart, bEnd, _) in FindBalancedBracePairs(vmdlText))
+        {
+            int len = bEnd - bStart + 1;
+            // Cheap header probe — only inspect the first 80 chars to decide _class.
+            var headLen = Math.Min(80, len);
+            var head = vmdlText.Substring(bStart, headLen);
+
+            if (animFileRx.IsMatch(head))
+            {
+                var block = vmdlText.Substring(bStart, len);
+                var nameM = nameRx.Match(block);
+                if (nameM.Success)
+                    animFiles.Add((bStart, bEnd, nameM.Groups[1].Value));
+            }
+            else if (extractMotionRx.IsMatch(head))
+            {
+                var body = vmdlText.Substring(bStart, len);
+                ems.Add((bStart, len, body));
+            }
+        }
+
+        // Pass 2: bind each ExtractMotion to its smallest enclosing AnimFile,
+        // collect a list of edits indexed by absolute offset.
+        var edits = new List<(int Start, int Len, string OldBody, string NewBody, MotionProfile P, bool ProfileFound)>();
+        int patchedTrue = 0, patchedFalse = 0, missingProfile = 0, unchanged = 0;
+        foreach (var em in ems)
+        {
+            string? animName = null;
+            int bestSpan = int.MaxValue;
+            foreach (var af in animFiles)
+            {
+                if (af.Start <= em.Start && em.Start + em.Len - 1 <= af.End)
+                {
+                    int span = af.End - af.Start;
+                    if (span < bestSpan) { bestSpan = span; animName = af.Name; }
+                }
+            }
+            if (animName == null) continue;
+
+            // Lookup priority:
+            //   1. Exact name (e.g. ".vmdl AnimFile.name = '@aw_run'" → "@aw_run").
+            //   2. Stripped of leading '@' / '@@' prefix in case the source
+            //      name carries the autolayer marker but the AnimFile in
+            //      .vmdl uses the bare form.
+            //   3. With added '@' / '@@' prefix in case the AnimFile uses
+            //      the bare user-facing sequence name but Valve's ANIM block
+            //      stores the autolayer-compressed variant. This is the
+            //      common case for hero locomotion: .vmdl has both
+            //      `@aw_run` (raw anim) and `aw_run` (sequence wrapper);
+            //      the donor map only contains `@aw_run` because the
+            //      m_movementArray sits there. We propagate the profile
+            //      to the sequence wrapper so ModelDoc compile sets the
+            //      same extract_t* on both.
+            bool found = motionMap.TryGetValue(animName, out var profile);
+            if (!found)
+            {
+                string[] candidates =
+                {
+                    "@" + animName,
+                    "@@" + animName,
+                    animName.TrimStart('@'),
+                };
+                foreach (var c in candidates)
+                {
+                    if (motionMap.TryGetValue(c, out var p2) && p2.HasAnyMotion)
+                    {
+                        profile = p2;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) missingProfile++;
+
+            var newBody = ApplyExtractFlags(em.Body, profile);
+            if (newBody == em.Body) { unchanged++; continue; }
+
+            edits.Add((em.Start, em.Len, em.Body, newBody, profile, found));
+        }
+
+        // Pass 3: apply in REVERSE position order so earlier edits don't
+        // invalidate offsets of later ones.
+        edits.Sort((a, b) => b.Start.CompareTo(a.Start));
+        var sb = new System.Text.StringBuilder(vmdlText);
+        foreach (var e in edits)
+        {
+            sb.Remove(e.Start, e.Len);
+            sb.Insert(e.Start, e.NewBody);
+            if (e.P.HasAnyMotion) patchedTrue++; else patchedFalse++;
+        }
+
+        if (verbose)
+            Console.WriteLine($"    ✓ ExtractMotion smart-sanitized: {patchedTrue} with motion, " +
+                $"{patchedFalse} in-place, {unchanged} already-correct, {missingProfile} unknown anims (defaulted to in-place)");
+
+        return sb.ToString();
+    }
+
+    /// <summary>
+    /// Apply <paramref name="p"/>'s flags onto an ExtractMotion node body
+    /// while preserving everything else (motion_type capitalisation, custom
+    /// fields, formatting). If a flag line is missing entirely it's left
+    /// alone — ModelDoc will fall back to its own default on Save.
+    /// </summary>
+    private static string ApplyExtractFlags(string emBody, MotionProfile p)
+    {
+        string Lit(bool b) => b ? "true" : "false";
+        emBody = System.Text.RegularExpressions.Regex.Replace(emBody, @"extract_tx\s*=\s*(?:true|false)", $"extract_tx = {Lit(p.Tx)}");
+        emBody = System.Text.RegularExpressions.Regex.Replace(emBody, @"extract_ty\s*=\s*(?:true|false)", $"extract_ty = {Lit(p.Ty)}");
+        emBody = System.Text.RegularExpressions.Regex.Replace(emBody, @"extract_tz\s*=\s*(?:true|false)", $"extract_tz = {Lit(p.Tz)}");
+        emBody = System.Text.RegularExpressions.Regex.Replace(emBody, @"extract_rz\s*=\s*(?:true|false)", $"extract_rz = {Lit(p.Rz)}");
+        emBody = SetMotionTypePascalCase(emBody);
+        return emBody;
+    }
+
+    private static string SetMotionTypePascalCase(string node)
+    {
+        return System.Text.RegularExpressions.Regex.Replace(node,
+            @"motion_type\s*=\s*""(uniform|linear|quadratic|none)""",
+            m =>
+            {
+                var v = m.Groups[1].Value;
+                // modeldoc41 doesn't ship a "None" variant; remap to "Uniform"
+                // (no-op semantically when extract_t*=false anyway).
+                var pascal = v.Equals("none", StringComparison.OrdinalIgnoreCase)
+                    ? "Uniform"
+                    : char.ToUpperInvariant(v[0]) + v.Substring(1);
+                return $"motion_type = \"{pascal}\"";
+            });
+    }
+
+    /// <summary>
+    /// Read <c>m_movementArray</c> from the resource's ANIM block and
+    /// summarise per-anim which motion components carry data. Threshold
+    /// 1e-3 is conservative (Valve stores e.g. v0=452.55 for run, 0.00 for
+    /// idle — never anywhere near 0.001).
+    /// </summary>
+    private static Dictionary<string, MotionProfile> BuildMotionProfileFromResource(
+        ValveResourceFormat.Resource resource, bool verbose)
+    {
+        var map = new Dictionary<string, MotionProfile>(StringComparer.OrdinalIgnoreCase);
+        var animBlock = resource.GetBlockByType(ValveResourceFormat.BlockType.ANIM);
+        if (animBlock == null) return map;
+
+        object? animDataObj = null;
+        if (animBlock is ValveResourceFormat.ResourceTypes.BinaryKV3 bkv3) animDataObj = bkv3.Data;
+        else if (animBlock is ValveResourceFormat.ResourceTypes.KeyValuesOrNTRO kvOrNtro) animDataObj = kvOrNtro.Data;
+        if (animDataObj == null) return map;
+
+        ValveKeyValue.KVObject? animData = animDataObj switch
+        {
+            ValveKeyValue.KVDocument doc => doc.Root,
+            ValveKeyValue.KVObject kvo => kvo,
+            _ => null,
+        };
+        if (animData == null || !animData.ContainsKey("m_animArray")) return map;
+
+        const float kEps = 0.001f;
+        foreach (var kvp in animData["m_animArray"])
+        {
+            var an = kvp.Value;
+            var name = an["m_name"]?.ToString();
+            if (string.IsNullOrEmpty(name)) continue;
+            if (!an.ContainsKey("m_movementArray")) continue;
+            var movArr = an["m_movementArray"];
+            if (movArr == null || movArr.Count == 0) { map[name] = default; continue; }
+
+            bool tx = false, ty = false, tz = false, rz = false;
+            foreach (var mvKvp in movArr)
+            {
+                var mv = mvKvp.Value;
+                float v0 = SafeFloat(mv, "v0");
+                float v1 = SafeFloat(mv, "v1");
+                float ang = SafeFloat(mv, "angle");
+                if (Math.Abs(v0) > kEps) tx = true;
+                if (Math.Abs(v1) > kEps) ty = true;
+                if (Math.Abs(ang) > kEps) rz = true;
+                // tz: pos[2] non-zero → vertical translation extracted.
+                try
+                {
+                    if (mv.ContainsKey("position"))
+                    {
+                        var pos = mv["position"];
+                        if (pos != null && pos.Count >= 3)
+                        {
+                            int i = 0;
+                            foreach (var p in pos)
+                            {
+                                if (i == 2)
+                                {
+                                    try
+                                    {
+                                        var f = Convert.ToSingle(p.Value, System.Globalization.CultureInfo.InvariantCulture);
+                                        if (Math.Abs(f) > kEps) tz = true;
+                                    }
+                                    catch { }
+                                    break;
+                                }
+                                i++;
+                            }
+                        }
+                    }
+                }
+                catch { /* missing fields tolerated */ }
+            }
+            map[name] = new MotionProfile(tx, ty, tz, rz);
+        }
+
+        if (verbose)
+        {
+            int withMotion = 0;
+            foreach (var kv in map) if (kv.Value.HasAnyMotion) withMotion++;
+            Console.WriteLine($"    [motion-profile] {map.Count} anim(s) read from source ANIM block, {withMotion} carry motion");
+        }
+        return map;
+    }
+
+    private static float SafeFloat(ValveKeyValue.KVObject obj, string key)
+    {
+        if (!obj.ContainsKey(key)) return 0f;
+        try
+        {
+            var v = obj[key];
+            if (v == null) return 0f;
+            return Convert.ToSingle(v, System.Globalization.CultureInfo.InvariantCulture);
+        }
+        catch { return 0f; }
     }
 
     /// <summary>
@@ -1870,6 +2381,142 @@ internal static class Program
         var output = new StringBuilder(vmdlText);
         foreach (var (pos, txt) in insertions) output.Insert(pos, txt);
         return output.ToString();
+    }
+
+    /// <summary>
+    /// Reconstruct the MaterialGroupList node inside the .vmdl source
+    /// from the compiled .vmdl_c DATA block's <c>m_materialGroups</c>.
+    ///
+    /// Why VRF drops it: VRF's ModelExtract pipeline does not regenerate
+    /// MaterialGroupList nodes from compiled material-group data. As a
+    /// result, hero .vmdl_c files re-compiled from VRF-extracted .vmdl
+    /// sources lose all skin/persona variant groups (e.g. axe Fall20 skin,
+    /// pudge_cute calavera variant) and the default group entry.
+    ///
+    /// Format (verified via modeldoc_utils.dll string table — see
+    /// classes <c>MaterialGroupList</c>, <c>DefaultMaterialGroup</c>,
+    /// <c>MaterialGroup</c>, <c>BaseMaterialRemap</c>):
+    ///
+    /// <code>
+    /// {
+    ///     _class = "MaterialGroupList"
+    ///     children = [
+    ///         { _class = "DefaultMaterialGroup" name = "default" remaps = [ ] },
+    ///         {
+    ///             _class = "MaterialGroup"
+    ///             name = "1"
+    ///             remaps = [
+    ///                 { _class = "BaseMaterialRemap"
+    ///                   from = "materials/.../base.vmat"
+    ///                   to   = "materials/.../skin.vmat" },
+    ///                 ...
+    ///             ]
+    ///         },
+    ///     ]
+    /// }
+    /// </code>
+    ///
+    /// Each variant-group remap pairs <c>m_materialGroups[0].m_materials[i]</c>
+    /// (the default material) with <c>m_materialGroups[N].m_materials[i]</c>
+    /// (the variant material), preserving array ordering.
+    /// </summary>
+    private static string InjectMaterialGroupList(string vmdlText, Resource resource, MergeSummary summary, bool verbose)
+    {
+        if (resource.GetBlockByType(BlockType.DATA) is not KeyValuesOrNTRO dataBlock) return vmdlText;
+        if (dataBlock.Data is not KVObject data) return vmdlText;
+
+        IReadOnlyList<KVObject>? groups;
+        try { groups = data.GetArray("m_materialGroups"); }
+        catch { return vmdlText; }
+        if (groups == null || groups.Count == 0) return vmdlText;
+
+        // Idempotency: skip if MaterialGroupList already present.
+        if (vmdlText.Contains("\"MaterialGroupList\"", StringComparison.Ordinal))
+            return vmdlText;
+
+        // Read group [0] as the default reference list of materials.
+        // Each variant group [N] is a parallel array of overrides at the
+        // same indices.
+        string defaultGroupName;
+        string[]? defaultMaterials;
+        try
+        {
+            defaultGroupName = groups[0].GetStringProperty("m_name") ?? "default";
+            defaultMaterials = groups[0].GetArray<string>("m_materials");
+        }
+        catch { return vmdlText; }
+        if (defaultMaterials == null) return vmdlText;
+
+        var sb = new StringBuilder();
+        // Tab-based indentation matches the rest of VRF-emitted .vmdl text.
+        sb.Append("\t\t\t{\r\n");
+        sb.Append("\t\t\t\t_class = \"MaterialGroupList\"\r\n");
+        sb.Append("\t\t\t\tchildren = \r\n");
+        sb.Append("\t\t\t\t[\r\n");
+
+        // Default group (no remaps — engine pulls materials from the .vmesh).
+        sb.Append("\t\t\t\t\t{\r\n");
+        sb.Append("\t\t\t\t\t\t_class = \"DefaultMaterialGroup\"\r\n");
+        sb.Append("\t\t\t\t\t\tname = \"").Append(EscapeKv3(defaultGroupName)).Append("\"\r\n");
+        sb.Append("\t\t\t\t\t\tremaps = [  ]\r\n");
+        sb.Append("\t\t\t\t\t},\r\n");
+
+        // Variant groups: index 1..N — remap each default→variant material.
+        for (int gi = 1; gi < groups.Count; gi++)
+        {
+            string vname;
+            string[]? vmats;
+            try
+            {
+                vname = groups[gi].GetStringProperty("m_name") ?? gi.ToString();
+                vmats = groups[gi].GetArray<string>("m_materials");
+            }
+            catch { continue; }
+            if (vmats == null || vmats.Length == 0) continue;
+
+            sb.Append("\t\t\t\t\t{\r\n");
+            sb.Append("\t\t\t\t\t\t_class = \"MaterialGroup\"\r\n");
+            sb.Append("\t\t\t\t\t\tname = \"").Append(EscapeKv3(vname)).Append("\"\r\n");
+            sb.Append("\t\t\t\t\t\tremaps = \r\n");
+            sb.Append("\t\t\t\t\t\t[\r\n");
+
+            int pairCount = Math.Min(defaultMaterials.Length, vmats.Length);
+            for (int i = 0; i < pairCount; i++)
+            {
+                var fromMat = defaultMaterials[i] ?? "";
+                var toMat = vmats[i] ?? "";
+                // Skip identity remaps (some persona groups reuse some default
+                // materials and only swap one — those don't generate a remap).
+                if (string.Equals(fromMat, toMat, StringComparison.OrdinalIgnoreCase)) continue;
+
+                sb.Append("\t\t\t\t\t\t\t{\r\n");
+                sb.Append("\t\t\t\t\t\t\t\t_class = \"BaseMaterialRemap\"\r\n");
+                sb.Append("\t\t\t\t\t\t\t\tfrom = \"").Append(EscapeKv3(fromMat)).Append("\"\r\n");
+                sb.Append("\t\t\t\t\t\t\t\tto = \"").Append(EscapeKv3(toMat)).Append("\"\r\n");
+                sb.Append("\t\t\t\t\t\t\t},\r\n");
+            }
+            sb.Append("\t\t\t\t\t\t]\r\n");
+            sb.Append("\t\t\t\t\t},\r\n");
+        }
+
+        sb.Append("\t\t\t\t]\r\n");
+        sb.Append("\t\t\t},\r\n");
+
+        var injected = InjectIntoClassChildren(vmdlText, "RootNode", sb.ToString(), verbose);
+        if (!ReferenceEquals(injected, vmdlText))
+        {
+            summary.MaterialGroupListInjected++;
+            if (verbose)
+                Console.WriteLine($"    ✓ injected MaterialGroupList ({groups.Count} group(s))");
+        }
+        return injected;
+    }
+
+    private static string EscapeKv3(string s)
+    {
+        // KV3 string-literal escaping: backslash and double-quote.
+        if (string.IsNullOrEmpty(s)) return string.Empty;
+        return s.Replace("\\", "\\\\").Replace("\"", "\\\"");
     }
 
     /// <summary>
@@ -2477,10 +3124,20 @@ internal static class Program
                 int actWeight = 1;
                 try { actName = activities[i].GetStringProperty("m_name"); }
                 catch { continue; }
-                if (string.IsNullOrEmpty(actName) || actName.StartsWith("ACT_", StringComparison.Ordinal)) continue;
+                // Skip ACT_* entries (those come from the primary activity_name
+                // field on the AnimFile node, not from modifiers). DO NOT skip
+                // empty names — Valve writes literal `name = ""` slots in
+                // m_activityArray for some sequences (e.g. CM 'ward_stun'),
+                // and ModelDoc compile reproduces them only if we inject the
+                // matching ActivityModifier node with activity_name = "".
+                if (actName == null) continue;
+                if (actName.StartsWith("ACT_", StringComparison.Ordinal)) continue;
                 try { actWeight = activities[i].GetInt32Property("m_nWeight"); } catch { /* default 1 */ }
-                if (!mods.Any(m => string.Equals(m.Name, actName, StringComparison.OrdinalIgnoreCase)))
-                    mods.Add((actName, actWeight));
+                // No de-duplication: Valve's m_activityArray legitimately contains
+                // repeated entries (e.g. CM 'dplus_loadout_spawn' has 'loadout'
+                // listed twice). Each duplicate becomes a separate ActivityModifier
+                // child node so ModelDoc compile reproduces the exact entry count.
+                mods.Add((actName, actWeight));
             }
             if (mods.Count > 0) modsByName[animName] = mods;
         }
@@ -2901,7 +3558,8 @@ internal static class Program
                 try { actName = activities[i].GetStringProperty("m_name"); }
                 catch { continue; }
                 if (string.IsNullOrEmpty(actName) || actName.StartsWith("ACT_", StringComparison.Ordinal)) continue;
-                if (!mods.Contains(actName, StringComparer.OrdinalIgnoreCase)) mods.Add(actName);
+                // No dedup: see InjectActivityModifierFields above for rationale.
+                mods.Add(actName);
             }
             if (mods.Count > 0) modsByName[animName] = mods;
         }
@@ -4475,6 +5133,15 @@ internal static class Program
             "                               output matches Valve's at the semantic level.\n" +
             "                               Replaces manual ModelDoc Save & Build workflow.\n" +
             "      --resourcecompiler <p>   Path to resourcecompiler.exe (auto-detected from --copy-to).\n" +
+            "      --fix-motion <vmdl_c>    STANDALONE: patch m_movementArray in an already-compiled\n" +
+            "                               .vmdl_c by copying values from --donor-vpk. Use when you\n" +
+            "                               compiled in ModelDoc and the model now \"detaches\" from\n" +
+            "                               its hero on movespeed items (locomotion treadmill bug).\n" +
+            "                               Skips full extract pipeline. Requires --donor-vpk.\n" +
+            "      --donor-vpk <pak.vpk>    Original Valve VPK to copy m_movementArray from\n" +
+            "                               (used by --fix-motion and --build).\n" +
+            "      --donor-inner <path>     Override auto-detected inner VPK path for --fix-motion\n" +
+            "                               (e.g. \"models/heroes/arc_warden/arc_warden.vmdl_c\").\n" +
             "      --no-motion-sanitize     Skip ExtractMotion neutralization in .vmdl source.\n" +
             "      --keep-multipose-layers  Skip stripping AnimAddLayer refs to m_bMulti=1 sequences\n" +
             "                               (the v5.3.1 in-match flipped-body fix - opt out only if a\n" +

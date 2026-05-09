@@ -1,0 +1,42 @@
+# ---------------------------------------------------------------------------
+# Build / IDE artefacts
+# ---------------------------------------------------------------------------
+bin/
+obj/
+*.user
+*.suo
+.vs/
+.vscode/
+.idea/
+
+# NuGet
+*.nupkg
+*.snupkg
+.nuget/
+packages/
+
+# ---------------------------------------------------------------------------
+# Workspace scratch — keep the repo lean
+# ---------------------------------------------------------------------------
+# Valve game content extracted for local testing
+valve_pure/
+valve_pure_extract/
+out/
+out_*/
+_xtest/
+_scratch/
+
+# Tooling logs / scanner dumps
+all_files.txt
+*.log
+*.tmp
+Diag/bin/
+Diag/obj/
+
+# ---------------------------------------------------------------------------
+# OS junk
+# ---------------------------------------------------------------------------
+Thumbs.db
+Desktop.ini
+.DS_Store
+*~
